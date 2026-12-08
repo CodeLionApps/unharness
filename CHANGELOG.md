@@ -6,6 +6,12 @@ All notable changes to Unharness are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Claude Code: a skill whose `SKILL.md` the agent read itself (`Read`, `cat` in Bash) counts in SKILLS, once per run
+  and only when the Skill tool did not load it, the way Codex runs already counted. Covers skills outside the
+  session's `.claude/skills`, e.g. those of a subdirectory of a monorepo.
+
 ## [0.3.0] - 2026-11-25
 
 ### Added

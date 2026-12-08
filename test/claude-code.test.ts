@@ -106,6 +106,11 @@ test('skills, compaction, files', () => {
   assert.equal(s.source, 'user'); // fixtures/claude-code/skills/demo-skill exists
   assert.ok(s.tokens_loaded! > 100);
   assert.deepEqual(byId(RESUMED).skills.map((x) => [x.skill_name, x.source]), [['demo-skill', 'user']]); // slash command
+  // SKILL.md read by hand (cat) counts once per skill, without the Skill tool
+  assert.deepEqual(byId(EXPLORE).skills, [
+    { skill_name: 'review', source: 'project', tokens_loaded: null },
+    { skill_name: 'pdf', source: 'user', tokens_loaded: null },
+  ]);
   assert.deepEqual(byId(MAIN).compactions, [{ at_request_seq: 12, trigger: 'manual', tokens_before: 639799, tokens_after: 29005 }]);
   assert.deepEqual(byId(MAIN).files.map((f) => `${f.op}:${f.path}`), ['read:<outside-repo>', 'read:src/app.ts', 'edit:src/app.ts', 'search:src']);
   assert.deepEqual(byId(RESUMED).files.map((f) => `${f.op}:${f.path}`), ['search:src']);
