@@ -8,9 +8,16 @@ All notable changes to Unharness are documented here. The format follows
 
 ### Added
 
-- Claude Code: a skill whose `SKILL.md` the agent read itself (`Read`, `cat` in Bash) counts in SKILLS, once per run
+- Claude Code: a skill whose `SKILL.md` the agent read itself (`Read`, or `cat`/`head`/`sed -n`… in Bash; writes, edits and grep do not count) counts in SKILLS, once per run
   and only when the Skill tool did not load it, the way Codex runs already counted. Covers skills outside the
   session's `.claude/skills`, e.g. those of a subdirectory of a monorepo.
+
+### Changed
+
+- A resumed session (`<id>`, `<id>#1`, …) is one run in `runs`, `run <id>`, the dashboard, `report` and
+  `compare`: cost, tokens, tools, skills, subagents and checks of all its segments together, with a SEGMENTS table.
+  `run <id>#n` (`<id>#0` for the first) shows one segment; `runs --session`, `compare --by setup`, setup history
+  and `export` keep segments, since the setup can change between resumes.
 
 ## [0.3.0] - 2026-11-25
 

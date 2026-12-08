@@ -146,6 +146,11 @@ function runShow(db: DB, id: string) {
   console.log(`repo ${r.repo ?? '—'}  branch ${r.branch ?? '—'}  setup ${r.setup_fingerprint_id ?? '—'}${r.tags.length ? `  tags ${r.tags.join(',')}` : ''}`);
   if (r.parent_run_id) console.log(`parent ${r.parent_run_id}`);
   if (r.resumed_from_run_id) console.log(`resumed from ${r.resumed_from_run_id}`);
+  if (d.segments.length) {
+    console.log(`\nSEGMENTS (${d.segments.length}) — one per process (resume); \`unharness run <segment>\` shows one`);
+    table(d.segments.map((x, i) => [i ? x.id.slice(x.id.indexOf('#')) : '#0', when(x.started_at), when(x.ended_at), money(x.cost_total, x.cost_missing), x.total.tool_calls, dur(x.active_ms), x.setup_fingerprint_id ?? '—']),
+      ['segment', 'started', 'ended', 'cost', 'tools', 'active', 'setup']);
+  }
   console.log(`${when(r.started_at)} → ${when(r.ended_at)}  active ${dur(r.active_ms)}  in tools ${dur(r.tool_ms)}${r.model_ms ? `  in model ${dur(r.model_ms)}` : ''}`);
   console.log(`\nCOST ${money(r.cost_total, r.cost_missing)} (own ${money(r.cost)})   models ${r.models.join(', ') || '—'}`);
   console.log(`tokens: input ${num(r.input)}  output ${num(r.output)}  reasoning ${num(r.reasoning)}  cache read ${num(r.cache_read)}  cache write ${num(r.cache_write)}  hit rate ${pct(hitRate(r))}`);
@@ -246,7 +251,7 @@ function exportCmd(db: DB, v: Record<string, any>) {
   const format = v.format ?? 'json';
   let out: string;
   if (format === 'csv') {
-    const rows = q.filterRuns(q.allRuns(db), { rootsOnly: false });
+    const rows = q.filterRuns(q.allRuns(db, { segments: true }), { rootsOnly: false });
     const cols = Object.keys(rows[0] ?? {}) as (keyof q.RunRow)[];
     const esc = (x: unknown) => { const s = Array.isArray(x) ? x.join(';') : x == null ? '' : String(x); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
     out = [cols.join(','), ...rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\n');
