@@ -22,8 +22,18 @@ const DENIAL = /^(Permission for this (action|command) was denied|The user doesn
 const EXIT = /^(?:Error: )?Exit code (\d+)/;
 const SKILL_BODY = 'Base directory for this skill';
 // A SKILL.md read by hand (Read, cat) instead of the Skill tool, e.g. a skill outside the session's .claude/skills.
-const SKILL_PATH = /([^\s"'`<>;|&()]*skills)\/([\w.-]+)\/SKILL\.md/g;
+const SKILL_PATH = /^(.*skills)\/([\w.-]+)\/SKILL\.md$/;
 const SKILL_ROOT = /(^|\/)(\.(claude|agents)\/)?\.?skills$|node_modules|\/plugins\//;
+const READER = /^(cat|head|tail|less|more|bat|sed)$/;
+// Files a Bash command reads: arguments of a plain reader (cat, head, sed without -i…), never a redirect target.
+// shortcut: no real shell parsing (quotes with spaces, xargs, find -exec are missed); fine for agents' usual `cat x | head`.
+export function bashReads(command: string): string[] {
+  return command.split(/&&|\|\||[;|\n]/).flatMap((seg) => {
+    const args = seg.replace(/\d*>>?&?\s*\S+/g, ' ').trim().split(/\s+/).map((a) => a.replace(/^['"]|['"]$/g, ''));
+    if (!READER.test(args[0] ?? '') || (args[0] === 'sed' && args.some((a) => /^(-i|--in-place)/.test(a)))) return [];
+    return args.slice(1).filter((a) => !a.startsWith('-'));
+  });
+}
 
 const ls = (dir: string) => { try { return readdirSync(dir); } catch { return []; } };
 const readJson = (f: string): any => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
@@ -211,9 +221,10 @@ function build(u: Unit, ctx: Ctx): RunBundle | null {
       }
       toolCalls.push(tc);
       fileOps.push(...filesOf(b.name, b.input));
-      const read = b.name === 'Read' ? b.input?.file_path : b.name === 'Bash' ? b.input?.command : null;
-      if (typeof read === 'string') for (const sm of read.matchAll(SKILL_PATH)) {
-        if (SKILL_ROOT.test(sm[1]) && !skillReads.has(sm[2])) skillReads.set(sm[2], { prefix: sm[1], tokens: b.name === 'Read' && status === 'ok' ? estimateTokens(resText) : null });
+      const read = status !== 'ok' ? [] : b.name === 'Read' ? [b.input?.file_path] : b.name === 'Bash' && typeof b.input?.command === 'string' ? bashReads(b.input.command) : [];
+      for (const f of read) {
+        const sm = typeof f === 'string' ? SKILL_PATH.exec(f) : null;
+        if (sm && SKILL_ROOT.test(sm[1]) && !skillReads.has(sm[2])) skillReads.set(sm[2], { prefix: sm[1], tokens: b.name === 'Read' ? estimateTokens(resText) : null });
       }
 
       const forked = b.name === 'Skill' && res?.line.toolUseResult?.status === 'forked';

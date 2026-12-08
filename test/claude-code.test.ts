@@ -116,6 +116,13 @@ test('skills, compaction, files', () => {
   assert.deepEqual(byId(RESUMED).files.map((f) => `${f.op}:${f.path}`), ['search:src']);
 });
 
+test('bashReads: only what a plain reader reads, never writes or mentions', async () => {
+  const { bashReads } = await import('../src/adapters/claude-code.ts');
+  assert.deepEqual(bashReads('cat a/SKILL.md | head -60; ls .claude/skills && sed -n 1,20p "b/SKILL.md" 2>/dev/null'), ['a/SKILL.md', '1,20p', 'b/SKILL.md']);
+  for (const c of ['cat > a/SKILL.md <<EOF', 'echo x >> a/SKILL.md', 'echo x | tee a/SKILL.md', 'sed -i "" s/x/y/ a/SKILL.md', 'grep -n x a/SKILL.md', 'ls a/SKILL.md', 'cp a/SKILL.md b/'])
+    assert.deepEqual(bashReads(c).filter((f) => f.endsWith('SKILL.md')), [], c);
+});
+
 test('fingerprint: names only, user skill + model + harness', async () => {
   const fp = await claudeCode.fingerprint({ cwd: byId(MAIN).cwd, model: 'claude-opus-5-5', harness_version: '2.1.304' });
   const names = fp.components.map((c) => `${c.kind}/${c.name}`);
