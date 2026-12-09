@@ -6,6 +6,8 @@ All notable changes to Unharness are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-09
+
 ### Fixed
 
 - `sync` (and `sync --rebuild`) reads every Claude Code and Codex directory it knows: each `sources` path that has
