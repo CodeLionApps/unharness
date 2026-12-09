@@ -6,6 +6,8 @@ All notable changes to Unharness are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Added
 
 - Claude Code: a skill whose `SKILL.md` the agent read itself (`Read`, or `cat`/`head`/`sed -n`… in Bash; writes, edits and grep do not count) counts in SKILLS, once per run
