@@ -47,7 +47,7 @@ Unharness parses the session logs your agents already write to disk (`~/.claude/
 - Checks: the class of a recognised check (for example `test:jest` or `typecheck:tsc`), the runner, exit code, pass or fail, and duration. The shell command is read in memory to classify it and then discarded.
 - Skills invoked, subagents spawned, and compactions (with token counts before and after).
 - Files read and edited, as paths **relative to the repository root**. Anything outside the repository is recorded only as `<outside-repo>`.
-- Per checkout directory seen while it existed: its repository name, keyed by a hash of the path (in `state.sqlite`). A session whose worktree was deleted before `sync` or `sync --rebuild` still gets the right repository this way.
+- Per checkout directory seen while it existed: its repository name, keyed by a hash of the path, and the same name keyed by a hash of its parent directory (in `state.sqlite`). A session whose worktree was deleted before `sync` or `sync --rebuild` still gets the right repository this way. A worktree deleted before Unharness ever saw it takes the repository of the checkouts next to it (existing or remembered), if they all belong to one repository, as with tools that put each task's worktree under their own per-repository directory; otherwise it is named after its directory.
 - A setup fingerprint: the *names and content hashes* of your agent configuration (`CLAUDE.md` / `AGENTS.md`, rules, skills, agents, commands, hooks, settings, MCP server definitions, model, harness version). Secret-looking keys such as `env`, `headers` or `token` are removed before hashing. File contents are never stored.
 
 **What is never stored**
@@ -196,13 +196,13 @@ When `sync` imports a session, it chooses a profile in this order:
 ]
 ```
 
-`sync` only reads the account directories it is pointed at: a hook runs with the agent's environment, so the hook of a Claude Code account reads that account (Claude Code passes `CLAUDE_CONFIG_DIR` to its hooks), while a manual `unharness sync` reads `CLAUDE_CONFIG_DIR`/`CODEX_HOME` from your shell, or `~/.claude` and `~/.codex`.
+`sync` reads every account directory it knows: each `sources` path, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` (Claude Code passes `CLAUDE_CONFIG_DIR` to its hooks), and `~/.claude` and `~/.codex`, each directory once even when two of these paths lead to it. So a hook of any account, or a manual `unharness sync` from any shell, imports the sessions of all of them, each routed by the directory it was read from. User skills and the setup fingerprint come from the account directory the session ran in. List every account directory you use in `sources`, so `sync` finds it.
 
 A git worktree (for example a Codex worktree under `~/.codex/worktrees`) also matches the `.unharness.json` and routes of its main checkout.
 
 Read commands use `-p/--profile`, then the `UNHARNESS_PROFILE` environment variable, then `default`. `unharness dashboard -p private` restarts the dashboard on that profile.
 
-Changing routes does not move runs that were already imported. To re-sort everything, run `unharness sync --rebuild`. It asks first, writes a `db.sqlite.bak` backup of each database, deletes the runs imported from logs, and imports them again. Manual tags are kept, a run whose checkout has been deleted since keeps its repository name, and eve runs are left alone. Sessions whose logs are already gone cannot be re-imported (Claude Code deletes transcripts after `cleanupPeriodDays`, 30 days by default).
+Changing routes does not move runs that were already imported. To re-sort everything, run `unharness sync --rebuild`. It asks first, writes a `db.sqlite.bak` backup of each database, deletes the runs imported from logs, and imports them again. It re-imports from every account directory `sync` reads (above), whatever shell it runs in. Manual tags are kept, a run whose checkout has been deleted since keeps its repository name, and eve runs are left alone. Sessions whose logs are already gone cannot be re-imported (Claude Code deletes transcripts after `cleanupPeriodDays`, 30 days by default).
 
 ### Custom check rules
 
@@ -244,8 +244,8 @@ Runs that used a model missing from the table are marked with `*`, and their cos
 | `UNHARNESS_USER` | User name stored with each run (default: your OS user name). |
 | `UNHARNESS_PROFILE` | Profile used by read commands when `-p` isn't given. |
 | `UNHARNESS_NO_UPDATE_CHECK=1` | Disables the daily update check. |
-| `UNHARNESS_CLAUDE_DIR` | Claude Code directory to read (default `$CLAUDE_CONFIG_DIR`, then `~/.claude`). |
-| `UNHARNESS_CODEX_DIR` | Codex directory to read (default `$CODEX_HOME`, then `~/.codex`). |
+| `UNHARNESS_CLAUDE_DIR` | The only Claude Code directory to read (default: every `sources` path with a `projects` directory, `$CLAUDE_CONFIG_DIR` and `~/.claude`). |
+| `UNHARNESS_CODEX_DIR` | The only Codex directory to read (default: every `sources` path with a `sessions` directory, `$CODEX_HOME` and `~/.codex`). |
 
 ## eve integration
 

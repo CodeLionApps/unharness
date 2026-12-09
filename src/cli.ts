@@ -107,7 +107,7 @@ A backup of each database is written to db.sqlite.bak first. Manual tags are kep
             // fingerprint only for first import; saveBundle keeps an existing one
             const known = db.prepare('SELECT setup_fingerprint_id, repo FROM run WHERE id = ?').get(b.run.id) as { setup_fingerprint_id: string | null; repo: string | null } | undefined;
             keepRepo(b, oldRepos.get(b.run.id) ?? known?.repo);
-            const fp = known?.setup_fingerprint_id ? null : await a.fingerprint({ cwd: b.cwd, model: b.requests[0]?.model ?? null, harness_version: b.run.harness_version });
+            const fp = known?.setup_fingerprint_id ? null : await a.fingerprint({ cwd: b.cwd, src: src.path, model: b.requests[0]?.model ?? null, harness_version: b.run.harness_version });
             tx(db, () => saveBundle(db, b, fp));
           }
           perProfile.set(profile, (perProfile.get(profile) ?? 0) + bundles.length);

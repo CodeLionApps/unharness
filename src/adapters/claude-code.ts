@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { activeMs, currentUser, estimateTokens, iso, machineId, mcpServer, repoInfo, repoRelative, toolKind, unionMs } from '../util.ts';
 import { dirComponents, fileComponent, makeFingerprint, valueComponent } from '../fingerprint.ts';
+import { logDirs } from '../profiles.ts';
 import type {
   Compaction, FileAccess, FileOp, HarnessAdapter, Request, RunBundle, SetupComponent, SkillInvocation, SourceRef, SubagentSpawn, ToolCall, ToolStatus,
 } from '../types.ts';
@@ -13,8 +14,13 @@ import type {
 
 type Line = Record<string, any>;
 
-// CLAUDE_CONFIG_DIR: Claude Code's own override, set for its hooks too, so a hook's sync reads the directory it ran from
+// CLAUDE_CONFIG_DIR: Claude Code's own override, set for its hooks too (setup installs hooks there)
 export const claudeDir = () => process.env.UNHARNESS_CLAUDE_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude');
+// Every account sync reads (UNHARNESS_CLAUDE_DIR alone if set), so a sync from any shell or hook sees all of them.
+export const claudeDirs = () => process.env.UNHARNESS_CLAUDE_DIR ? [process.env.UNHARNESS_CLAUDE_DIR]
+  : logDirs([process.env.CLAUDE_CONFIG_DIR, path.join(homedir(), '.claude')], 'projects');
+// <dir>/projects/<cwd-slug>/<sessionId>.jsonl -> <dir>
+const dirOf = (sessionFile: string) => path.dirname(path.dirname(path.dirname(sessionFile)));
 
 const SESSION_FILE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/;
 const TRANSCRIPT = new Set(['user', 'assistant', 'system', 'attachment']);
@@ -111,9 +117,9 @@ function filesOf(name: string, input: any): { p: string; op: FileOp }[] {
   }
 }
 
-function skillSource(name: string, cwd: string | null, root: string | null): SkillInvocation['source'] {
+function skillSource(name: string, dir: string, cwd: string | null, root: string | null): SkillInvocation['source'] {
   if (name.includes(':')) return 'plugin';
-  if (existsSync(path.join(claudeDir(), 'skills', name))) return 'user';
+  if (existsSync(path.join(dir, 'skills', name))) return 'user';
   if ([cwd, root].some((d) => d && existsSync(path.join(d, '.claude', 'skills', name)))) return 'project';
   return 'unknown';
 }
@@ -127,6 +133,7 @@ function readSkillSource(prefix: string, cwd: string | null, root: string | null
 
 interface Ctx {
   sessionId: string;
+  dir: string; // the Claude Code dir the session was read from
   msgOwner: Map<string, string>; // message.id -> run id (first owner; fork subagents replay parent lines)
   toolOwner: Map<string, string>; // tool_use id -> run id
   childOf: Map<string, string>; // tool_use id -> agentId it spawned
@@ -167,7 +174,7 @@ function build(u: Unit, ctx: Ctx): RunBundle | null {
     if (l.type === 'user') {
       const text = textOf(m?.content);
       if (pendingCommand && l.isMeta && !l.sourceToolUseID && text.startsWith(SKILL_BODY)) {
-        skills.push({ skill_name: pendingCommand, source: skillSource(pendingCommand, cwd, repoInfo(cwd).root), tokens_loaded: estimateTokens(text) });
+        skills.push({ skill_name: pendingCommand, source: skillSource(pendingCommand, ctx.dir, cwd, repoInfo(cwd).root), tokens_loaded: estimateTokens(text) });
       }
       pendingCommand = /<command-name>\/?([^<\s]+)<\/command-name>/.exec(text)?.[1] ?? null;
       continue;
@@ -230,7 +237,7 @@ function build(u: Unit, ctx: Ctx): RunBundle | null {
       const forked = b.name === 'Skill' && res?.line.toolUseResult?.status === 'forked';
       if (b.name === 'Skill') {
         const name = String(b.input?.skill ?? '').replace(/^\//, '');
-        if (name) skills.push({ skill_name: name, source: skillSource(name, cwd, repoInfo(cwd).root), tokens_loaded: skillBody.get(b.id) ?? null });
+        if (name) skills.push({ skill_name: name, source: skillSource(name, ctx.dir, cwd, repoInfo(cwd).root), tokens_loaded: skillBody.get(b.id) ?? null });
       }
       if (b.name === 'Agent' || b.name === 'Task' || forked) {
         const agentId = ctx.childOf.get(b.id);
@@ -283,10 +290,12 @@ export const claudeCode: HarnessAdapter = {
 
   // One SourceRef per session group: main file + subagent files (size = sum, mtime = max).
   async *discover() {
-    const projects = path.join(claudeDir(), 'projects');
-    for (const proj of ls(projects)) {
-      for (const f of ls(path.join(projects, proj))) {
-        if (!SESSION_FILE.test(f)) continue;
+    const seen = new Set<string>(); // a session copied into two dirs is read from the first dir only
+    for (const projects of claudeDirs().map((d) => path.join(d, 'projects'))) {
+      const here = new Set<string>();
+      for (const proj of ls(projects)) for (const f of ls(path.join(projects, proj))) {
+        if (!SESSION_FILE.test(f) || seen.has(f)) continue;
+        here.add(f);
         const file = path.join(projects, proj, f);
         let size = 0, mtime_ms = 0;
         for (const p of [file, ...subagentFiles(file)]) {
@@ -294,6 +303,7 @@ export const claudeCode: HarnessAdapter = {
         }
         yield { path: file, size, mtime_ms };
       }
+      for (const f of here) seen.add(f);
     }
   },
 
@@ -312,7 +322,7 @@ export const claudeCode: HarnessAdapter = {
     subs.sort((a, b) => firstTs(a).localeCompare(firstTs(b)));
     units.push(...subs);
 
-    const ctx: Ctx = { sessionId, msgOwner: new Map(), toolOwner: new Map(), childOf: new Map(), units: new Map(subs.map((s) => [s.agentId!, s])), index: new Map() };
+    const ctx: Ctx = { sessionId, dir: dirOf(src.path), msgOwner: new Map(), toolOwner: new Map(), childOf: new Map(), units: new Map(subs.map((s) => [s.agentId!, s])), index: new Map() };
     for (const u of units) {
       if (!ctx.index.has(u.file)) ctx.index.set(u.file, indexFile(u.file === src.path ? mainLines : u.lines));
       if (u.meta?.toolUseId) ctx.childOf.set(u.meta.toolUseId, u.agentId!);
@@ -334,7 +344,7 @@ export const claudeCode: HarnessAdapter = {
   },
 
   async fingerprint(ctx) {
-    const dir = claudeDir();
+    const dir = ctx.src ? dirOf(ctx.src) : claudeDir();
     const { root } = repoInfo(ctx.cwd);
     const user = settingsOf(path.join(dir, 'settings.json'));
     const c: SetupComponent[] = [
@@ -348,8 +358,8 @@ export const claudeCode: HarnessAdapter = {
       ...valueComponent('model', 'model', ctx.model),
       ...valueComponent('harness', 'claude-code', ctx.harness_version),
     ];
-    // ~/.claude.json sits next to ~/.claude; projects are keyed by launch cwd
-    const cfg = readJson(path.join(path.dirname(dir), '.claude.json')) ?? {};
+    // ~/.claude.json sits next to ~/.claude, but inside any other (CLAUDE_CONFIG_DIR) dir; projects are keyed by launch cwd
+    const cfg = readJson(dir === path.join(homedir(), '.claude') ? `${dir}.json` : path.join(dir, '.claude.json')) ?? {};
     const mcp = (scope: string, servers: unknown) =>
       Object.entries(servers && typeof servers === 'object' ? servers : {}).forEach(([n, v]) => c.push(...valueComponent('mcp', `${scope}:${n}`, v)));
     mcp('user', cfg.mcpServers);

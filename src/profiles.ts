@@ -5,7 +5,7 @@
 // A run goes to: the profile named in its repo's .unharness.json ({"profile": "..."}), else the longest matching
 // source (where its log was read from, e.g. CLAUDE_CONFIG_DIR / CODEX_HOME), else the longest matching route,
 // else "default" (null = don't collect). Without "profiles" there is one implicit profile in <home>.
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { home, mainCheckout, repoInfo } from './util.ts';
@@ -76,4 +76,16 @@ export function routeFor(cwd: string | null, c = loadConfig(), src?: string): st
   const hit = (src && longest(c.sources, [path.resolve(src)])) || longest(c.routes, [cwd && path.resolve(cwd), main].filter((d): d is string => !!d));
   if (hit && c.profiles[hit.profile]) return hit.profile;
   return c.default === undefined ? Object.keys(c.profiles)[0] : c.default;
+}
+
+// Agent directories to read logs from (e.g. every Claude Code account): each `sources` path, then the env/default ones,
+// that has `sub` (projects/, sessions/). One per real dir, spelled as first listed, so a `sources` path still matches.
+export function logDirs(dirs: (string | undefined)[], sub: string, c = loadConfig()): string[] {
+  const seen = new Set<string>();
+  return [...(c.sources ?? []).map((s) => expand(s.path)), ...dirs].filter((d): d is string => {
+    if (!d) return false;
+    let real: string;
+    try { real = realpathSync(path.join(d, sub)); } catch { return false; }
+    return !seen.has(real) && !!seen.add(real);
+  });
 }

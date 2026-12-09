@@ -125,6 +125,7 @@ export interface SourceRef {
 
 export interface RunContext {
   cwd: string | null;
+  src?: string; // SourceRef.path the run was read from: its agent dir holds the user setup
   model: string | null;
   harness_version: string | null;
 }

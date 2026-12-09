@@ -179,11 +179,14 @@ export function saveKnownRepos(state: DB) {
   tx(state, () => { for (const [h, name] of knownRepos) put.run(h, name); });
 }
 
-// A run whose cwd is gone gets only a dir-name guess from the adapter. It keeps the repo it was imported with before
-// (`prev`, while its checkout existed), which is then remembered for its dir; or takes one remembered since the parse.
+// A run whose cwd is gone gets only a guess from the adapter (its dir name, or the repo of the checkouts next to it).
+// It keeps the repo it was imported with before (`prev`, while its checkout existed), which is then remembered for its
+// dir; or takes one remembered since the parse. A dir-name `prev` (older versions) is no better than today's guess.
 export function keepRepo(b: RunBundle, prev?: string | null) {
-  if (!b.cwd || existsSync(b.cwd) || b.run.repo !== path.basename(b.cwd)) return;
-  if (prev && prev !== b.run.repo && repoInfo(b.cwd).guess) rememberRepo(b.cwd, prev);
+  if (!b.cwd || existsSync(b.cwd)) return;
+  const now = repoInfo(b.cwd), dirName = path.basename(b.cwd);
+  if (b.run.repo !== dirName && !(now.guess && b.run.repo === now.name)) return; // e.g. a Codex repo from its own metadata
+  if (prev && prev !== b.run.repo && prev !== dirName && now.guess) rememberRepo(b.cwd, prev);
   const ri = repoInfo(b.cwd);
   if (!ri.guess && ri.name) b.run.repo = ri.name;
 }
