@@ -41,12 +41,13 @@ Unharness parses the session logs your agents already write to disk (`~/.claude/
 
 **What is stored**
 
-- Per run: harness and version, repository name (from the `origin` remote, or the directory name), branch, start and end time, active time, your user name (the OS user name unless you set `UNHARNESS_USER`), and a machine id that is a hash of the hostname.
+- Per run: harness and version, repository name (from the `origin` remote, or the directory name of the main checkout, so a git worktree counts as its repository), branch, start and end time, active time, your user name (the OS user name unless you set `UNHARNESS_USER`), and a machine id that is a hash of the hostname.
 - Per model request: model, token counts (input, output, reasoning, cache read, cache write), and the computed cost.
 - Per tool call: tool name and kind, MCP server name, status (ok, error, denied), duration, and an estimated size of the result in tokens.
 - Checks: the class of a recognised check (for example `test:jest` or `typecheck:tsc`), the runner, exit code, pass or fail, and duration. The shell command is read in memory to classify it and then discarded.
 - Skills invoked, subagents spawned, and compactions (with token counts before and after).
 - Files read and edited, as paths **relative to the repository root**. Anything outside the repository is recorded only as `<outside-repo>`.
+- Per checkout directory seen while it existed: its repository name, keyed by a hash of the path (in `state.sqlite`). A session whose worktree was deleted before `sync` or `sync --rebuild` still gets the right repository this way.
 - A setup fingerprint: the *names and content hashes* of your agent configuration (`CLAUDE.md` / `AGENTS.md`, rules, skills, agents, commands, hooks, settings, MCP server definitions, model, harness version). Secret-looking keys such as `env`, `headers` or `token` are removed before hashing. File contents are never stored.
 
 **What is never stored**
@@ -201,7 +202,7 @@ A git worktree (for example a Codex worktree under `~/.codex/worktrees`) also ma
 
 Read commands use `-p/--profile`, then the `UNHARNESS_PROFILE` environment variable, then `default`. `unharness dashboard -p private` restarts the dashboard on that profile.
 
-Changing routes does not move runs that were already imported. To re-sort everything, run `unharness sync --rebuild`. It asks first, writes a `db.sqlite.bak` backup of each database, deletes the runs imported from logs, and imports them again. Manual tags are kept and eve runs are left alone. Sessions whose logs are already gone cannot be re-imported (Claude Code deletes transcripts after `cleanupPeriodDays`, 30 days by default).
+Changing routes does not move runs that were already imported. To re-sort everything, run `unharness sync --rebuild`. It asks first, writes a `db.sqlite.bak` backup of each database, deletes the runs imported from logs, and imports them again. Manual tags are kept, a run whose checkout has been deleted since keeps its repository name, and eve runs are left alone. Sessions whose logs are already gone cannot be re-imported (Claude Code deletes transcripts after `cleanupPeriodDays`, 30 days by default).
 
 ### Custom check rules
 

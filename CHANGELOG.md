@@ -6,6 +6,20 @@ All notable changes to Unharness are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+
+- A run in a git worktree is attributed to its repository, not to the worktree's directory (e.g. `t-1a2b3c4d` from
+  tools that put worktrees under their own directory). A repository without an `origin` remote is named after its main
+  checkout. A worktree deleted before `sync` or `sync --rebuild` keeps the repository it had while it existed:
+  Unharness remembers the repository of each checkout directory it has seen (by a hash of the path, in `state.sqlite`),
+  a run re-imported after its checkout was deleted keeps the repository it was imported with, and a deleted directory
+  inside a repository (e.g. a worktree under `.claude/worktrees`) takes that repository's name. A worktree deleted
+  before Unharness ever saw it still shows its directory name. Runs already imported with a directory name get the
+  repository after `unharness sync --rebuild` only if Unharness saw their checkout before; upgrade every install
+  (including the one the sync hooks run), since older versions refuse `state.sqlite` after this schema change.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

@@ -7,9 +7,8 @@
 // else "default" (null = don't collect). Without "profiles" there is one implicit profile in <home>.
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { home, repoInfo } from './util.ts';
+import { home, mainCheckout, repoInfo } from './util.ts';
 
 export interface Config {
   profiles?: Record<string, { home: string }>;
@@ -55,22 +54,6 @@ export function dbFile(profile?: string, c = loadConfig()): string {
 }
 
 const under = (p: string, dir: string) => p === dir || p.startsWith(dir + path.sep);
-
-// Main checkout of a linked git worktree (e.g. ~/.codex/worktrees/81b2/demo-repo -> ~/Code/demo-repo), else null.
-// Only works while the worktree still exists; a deleted one can't be traced back.
-// ponytail: git returns a realpath, so a route through a symlinked dir won't match the main checkout.
-const mainCache = new Map<string, string | null>();
-function mainCheckout(root: string): string | null {
-  if (!mainCache.has(root)) {
-    let main: string | null = null;
-    try {
-      const common = execFileSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
-      if (path.basename(common) === '.git' && path.dirname(common) !== root) main = path.dirname(common);
-    } catch { /* not a repo / gone */ }
-    mainCache.set(root, main);
-  }
-  return mainCache.get(root)!;
-}
 
 // Which profile a session working in `cwd` belongs to; null = don't collect. A worktree also matches the marker
 // and routes of its main checkout. `src` is the log file the session was read from, matched against `sources`.

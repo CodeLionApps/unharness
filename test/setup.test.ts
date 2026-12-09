@@ -100,6 +100,48 @@ test('routing: a worktree outside the routes follows its main checkout', () => {
   assert.equal(routeFor(wt, c), 'private');
 });
 
+test('repo name: a worktree is named after its repo, also once deleted (remembered across syncs)', async () => {
+  const { repoInfo, knownRepos } = await import('../src/util.ts');
+  const { loadKnownRepos, saveKnownRepos, keepRepo } = await import('../src/db.ts');
+  const base = path.join(realpathSync(tmp), 'repo-names');
+  const main = path.join(base, 'code', 'app'), wt = path.join(base, 'tool-worktrees', 'app', 't-1');
+  mkdirSync(main, { recursive: true });
+  const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'ignore' });
+  git(main, 'init', '-q');
+  git(main, 'commit', '-q', '--allow-empty', '-m', 'x');
+  git(main, 'worktree', 'add', '-q', wt);
+  mkdirSync(path.join(wt, 'pkg'));
+  // no remote: the main checkout's dir name, not the worktree's
+  assert.deepEqual(repoInfo(wt), { root: wt, name: 'app' });
+  assert.equal(repoInfo(path.join(wt, 'pkg')).name, 'app');
+  const state = openDb(path.join(base, 'state.sqlite'));
+  saveKnownRepos(state);
+  git(main, 'worktree', 'remove', '--force', wt);
+  knownRepos.clear();
+  loadKnownRepos(state); // a later sync, worktree gone
+  assert.deepEqual(repoInfo(path.join(wt, 'pkg', 'gone')), { root: wt, name: 'app' }); // never resolved before: memory by ancestor
+  // a worktree dir inside the repo (e.g. .claude/worktrees/x), deleted and never seen: its parent is still in the repo
+  assert.deepEqual(repoInfo(path.join(main, '.claude', 'worktrees', 'x')), { root: path.join(main, '.claude', 'worktrees', 'x'), name: 'app' });
+  // nothing known: the dir name is only a guess
+  const lost = path.join(base, 'tool-worktrees', 'app', 't-2');
+  assert.deepEqual(repoInfo(lost), { root: lost, name: 't-2', guess: true });
+
+  // a guessed run keeps the repo it had (e.g. before `sync --rebuild`); its sibling and subdir runs follow
+  const bundle = (cwd: string, repo: string | null) => ({ cwd, run: { repo } }) as any;
+  const a = bundle(lost, 't-2'), b = bundle(lost, 't-2'), sub = bundle(path.join(lost, 'apps', 'web'), 'web');
+  sub.run.repo = repoInfo(sub.cwd).name; // parsed before t-2 was remembered
+  keepRepo(a, 'app');
+  keepRepo(b, null);
+  keepRepo(sub, undefined);
+  assert.deepEqual([a.run.repo, b.run.repo, sub.run.repo], ['app', 'app', 'app']);
+  const other = bundle(path.join(base, 'elsewhere'), 'elsewhere');
+  keepRepo(other, 'elsewhere'); // prev was the same guess: nothing to keep
+  assert.equal(other.run.repo, 'elsewhere');
+  const live = bundle(main, 'app');
+  keepRepo(live, 'old-name'); // an existing checkout is resolved, never overridden
+  assert.equal(live.run.repo, 'app');
+});
+
 test('routing: sources (where the log was read from) beat routes, lose to the repo marker', () => {
   const repo = path.join(tmp, 'src-routing', 'code', 'repo');
   mkdirSync(repo, { recursive: true });
@@ -120,7 +162,7 @@ test('routing: sources (where the log was read from) beat routes, lose to the re
   assert.equal(routeFor(repo, c, log), null);
 });
 
-test('sync routes each session to its profile; --rebuild re-routes and keeps tags', async () => {
+test('sync routes each session to its profile; --rebuild re-routes and keeps tags and repos', async () => {
   const { main } = await import('../src/cli.ts');
   const count = (p: string) => (openDb(dbFile(p)).prepare("SELECT count(*) n FROM run WHERE harness = 'claude-code'").get() as { n: number }).n;
   // claude-code fixtures work in /nonexistent/unharness-fixture/demo-repo; codex fixtures elsewhere
@@ -136,6 +178,8 @@ test('sync routes each session to its profile; --rebuild re-routes and keeps tag
     assert.equal(count('work'), 0);
     const id = (openDb(dbFile('private')).prepare("SELECT id FROM run WHERE harness = 'claude-code' LIMIT 1").get() as { id: string }).id;
     openDb(dbFile('private')).prepare('INSERT INTO run_tag VALUES (?, ?)').run(id, 'exp:moved');
+    // as if imported while its (now deleted) checkout existed: the fixture cwd is gone, so re-import can only guess
+    openDb(dbFile('private')).prepare('UPDATE run SET repo = ? WHERE id = ?').run('real-repo', id);
 
     saveConfig({ profiles: { work: { home: path.join(tmp, 'w') }, private: { home: path.join(tmp, 'p') } }, routes: [], default: 'work' });
     await main(['sync', '--rebuild', '--yes']);
@@ -143,6 +187,8 @@ test('sync routes each session to its profile; --rebuild re-routes and keeps tag
     assert.equal(count('private'), 0);
     assert.ok(count('work') > 0);
     assert.ok(openDb(dbFile('work')).prepare('SELECT 1 FROM run_tag WHERE run_id = ? AND tag = ?').get(id, 'exp:moved'));
+    const repos = openDb(dbFile('work')).prepare("SELECT DISTINCT repo FROM run WHERE harness = 'claude-code'").all() as { repo: string }[];
+    assert.deepEqual(repos.map((r) => r.repo), ['real-repo']); // kept, and its dir remembered for the other runs there
   } finally {
     console.log = log;
   }

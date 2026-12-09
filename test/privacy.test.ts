@@ -35,7 +35,7 @@ const TEXT_ALLOWLIST = new Set([
   'check_run.run_id', 'check_run.check_class', 'check_run.runner',
   'setup_fingerprint.id', 'setup_fingerprint.created_at',
   'setup_component.fingerprint_id', 'setup_component.kind', 'setup_component.name', 'setup_component.hash', 'setup_component.content_ref',
-  'source_file.path_hash', 'source_file.adapter', 'source_file.imported_at',
+  'source_file.path_hash', 'source_file.adapter', 'source_file.imported_at', 'known_repo.dir_hash', 'known_repo.name',
   'otel_span.span_id', 'otel_span.trace_id', 'otel_span.parent_span_id', 'otel_span.session_id', 'otel_span.name',
   'otel_span.start_ns', 'otel_span.end_ns', 'otel_span.attrs', 'otel_span.received_at',
 ]);

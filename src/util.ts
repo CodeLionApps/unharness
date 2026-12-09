@@ -21,10 +21,36 @@ export const estimateTokens = (s: unknown): number => {
 export const machineId = () => sha256(hostname()).slice(0, 16);
 export const currentUser = () => process.env.UNHARNESS_USER ?? userInfo().username;
 
-const repoCache = new Map<string, { root: string | null; name: string | null }>();
+type RepoInfo = { root: string | null; name: string | null; guess?: boolean };
+const repoCache = new Map<string, RepoInfo>();
 
-// Repo root + name for a cwd. Name from origin remote, falling back to root dir basename.
-export function repoInfo(cwd: string | null): { root: string | null; name: string | null } {
+// Repo names seen while their checkout existed, by sha256 of the directory (no absolute paths are stored). sync keeps
+// them in state.sqlite, so a session whose worktree was deleted before sync (or `sync --rebuild`) keeps its repo.
+export const knownRepos = new Map<string, string>();
+export function rememberRepo(dir: string, name: string) {
+  knownRepos.set(sha256(dir), name);
+  repoCache.clear(); // a cached guess for this dir (or below) is stale now
+}
+
+// Main checkout of a linked git worktree (e.g. ~/.codex/worktrees/81b2/demo-repo -> ~/Code/demo-repo), else null.
+// Only works while the worktree still exists.
+// ponytail: git returns a realpath, so a route through a symlinked dir won't match the main checkout.
+const mainCache = new Map<string, string | null>();
+export function mainCheckout(root: string): string | null {
+  if (!mainCache.has(root)) {
+    let main: string | null = null;
+    try {
+      const common = execFileSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+      if (path.basename(common) === '.git' && path.dirname(common) !== root) main = path.dirname(common);
+    } catch { /* not a repo / gone */ }
+    mainCache.set(root, main);
+  }
+  return mainCache.get(root)!;
+}
+
+// Repo root + name for a cwd. Name from origin remote, falling back to the dir name of the main checkout (a linked
+// worktree is named after the repo, not its own dir). `guess`: the cwd is gone and nothing better was known.
+export function repoInfo(cwd: string | null): RepoInfo {
   if (!cwd) return { root: null, name: null };
   const hit = repoCache.get(cwd);
   if (hit) return hit;
@@ -36,14 +62,25 @@ export function repoInfo(cwd: string | null): { root: string | null; name: strin
     }
   };
   const root = git('rev-parse', '--show-toplevel');
-  const remote = root ? git('remote', 'get-url', 'origin') : null;
-  // An existing non-git dir (e.g. ~) is not a repo: no name, every path counts as outside. A cwd that no longer
-  // exists (deleted worktree / temp checkout) can't be inspected, so fall back to treating it as the repo root.
-  // ponytail: that fallback can't tell a deleted non-repo dir from a deleted repo.
-  const gone = !root && !existsSync(cwd);
-  const base = root ?? (gone ? cwd : null);
-  const name = remote ? remote.replace(/\.git$/, '').split(/[/:]/).pop()! : base && path.basename(base);
-  const info = { root: base, name: name || null };
+  let info: RepoInfo;
+  if (root) {
+    const remote = git('remote', 'get-url', 'origin');
+    const name = remote ? remote.replace(/\.git$/, '').split(/[/:]/).pop()! : path.basename(mainCheckout(root) ?? root);
+    info = { root, name: name || null };
+    if (info.name) knownRepos.set(sha256(root), info.name);
+  } else if (existsSync(cwd)) {
+    info = { root: null, name: null }; // an existing non-git dir (e.g. ~) is not a repo: every path counts as outside
+  } else {
+    // Gone (deleted worktree / temp checkout): the deepest dir above it whose repo was seen while it existed, else an
+    // existing parent inside a repo (a worktree dir kept inside the repo), else treat the cwd as a repo root named
+    // after itself. ponytail: that last guess can't tell a deleted non-repo dir from a deleted repo.
+    let up = cwd;
+    while (!knownRepos.has(sha256(up)) && path.dirname(up) !== up) up = path.dirname(up);
+    let parent = path.dirname(cwd);
+    while (!existsSync(parent)) parent = path.dirname(parent);
+    const known = knownRepos.get(sha256(up)), above = known ? null : repoInfo(parent).name;
+    info = known ? { root: up, name: known } : above ? { root: cwd, name: above } : { root: cwd, name: path.basename(cwd) || null, guess: true };
+  }
   repoCache.set(cwd, info);
   return info;
 }
