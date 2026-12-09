@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { activeMs, currentUser, estimateTokens, iso, machineId, mcpServer, repoInfo, repoRelative, sha256, toolKind, unionMs } from '../util.ts';
 import { dirComponents, fileComponent, makeFingerprint, valueComponent } from '../fingerprint.ts';
+import { logDirs } from '../profiles.ts';
 import type {
   Compaction, FileAccess, FileOp, HarnessAdapter, Request, RunBundle, SetupComponent, SkillInvocation, SourceRef, ToolCall, ToolKind, ToolStatus,
 } from '../types.ts';
@@ -11,6 +12,9 @@ import type {
 // Envelope {timestamp, type, payload}; researched on cli 0.63 -> 0.164. Text is read in memory only and dropped.
 
 export const codexDir = () => process.env.UNHARNESS_CODEX_DIR ?? process.env.CODEX_HOME ?? path.join(homedir(), '.codex');
+// Every Codex home sync reads (UNHARNESS_CODEX_DIR alone if set), as for Claude Code.
+export const codexDirs = () => process.env.UNHARNESS_CODEX_DIR ? [process.env.UNHARNESS_CODEX_DIR]
+  : logDirs([process.env.CODEX_HOME, path.join(homedir(), '.codex')], 'sessions');
 
 type Ev = { i: number; ts: number; type: string; p: any };
 // Internal tool call; only `tc` leaves this module.
@@ -444,12 +448,13 @@ export const codex: HarnessAdapter = {
   parserVersion: 2,
 
   async *discover() {
-    const dir = path.join(codexDir(), 'sessions');
-    let names: string[];
-    try { names = (readdirSync(dir, { recursive: true }) as string[]).filter((n) => /(^|[/\\])rollout-[^/\\]*\.jsonl$/.test(n)).sort(); } catch { return; }
-    for (const n of names) {
-      const p = path.join(dir, n);
-      try { const st = statSync(p); yield { path: p, size: st.size, mtime_ms: st.mtimeMs } satisfies SourceRef; } catch { /* vanished */ }
+    for (const dir of codexDirs().map((d) => path.join(d, 'sessions'))) {
+      let names: string[];
+      try { names = (readdirSync(dir, { recursive: true }) as string[]).filter((n) => /(^|[/\\])rollout-[^/\\]*\.jsonl$/.test(n)).sort(); } catch { continue; }
+      for (const n of names) {
+        const p = path.join(dir, n);
+        try { const st = statSync(p); yield { path: p, size: st.size, mtime_ms: st.mtimeMs } satisfies SourceRef; } catch { /* vanished */ }
+      }
     }
   },
 
@@ -458,7 +463,8 @@ export const codex: HarnessAdapter = {
   },
 
   async fingerprint(ctx) {
-    const base = codexDir();
+    // <home>/sessions/YYYY/MM/DD/rollout-*.jsonl -> <home>
+    const base = ctx.src?.includes(`${path.sep}sessions${path.sep}`) ? ctx.src.slice(0, ctx.src.lastIndexOf(`${path.sep}sessions${path.sep}`)) : codexDir();
     const { root } = repoInfo(ctx.cwd);
     const comps: SetupComponent[] = [
       ...fileComponent('instructions', 'user:AGENTS.md', path.join(base, 'AGENTS.md')),

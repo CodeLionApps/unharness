@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { hostname, userInfo, homedir } from 'node:os';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import type { ToolKind } from './types.ts';
 
@@ -26,10 +26,35 @@ const repoCache = new Map<string, RepoInfo>();
 
 // Repo names seen while their checkout existed, by sha256 of the directory (no absolute paths are stored). sync keeps
 // them in state.sqlite, so a session whose worktree was deleted before sync (or `sync --rebuild`) keeps its repo.
+// Also `<sha256(parent)>/<name>` -> name per checkout, so a deleted dir can look up the repos of its siblings.
 export const knownRepos = new Map<string, string>();
-export function rememberRepo(dir: string, name: string) {
+const remember = (dir: string, name: string) => {
   knownRepos.set(sha256(dir), name);
+  knownRepos.set(`${sha256(path.dirname(dir))}/${name}`, name);
+};
+export function rememberRepo(dir: string, name: string) {
+  remember(dir, name);
   repoCache.clear(); // a cached guess for this dir (or below) is stale now
+  siblingCache.clear();
+}
+
+// The one repo of the checkouts in `parent` (existing dirs and ones remembered there), else null. For tools that put
+// each task's worktree of a repo under their own directory and delete it when the task ends. Any non-repo dir or a
+// second repo there means no answer. shortcut: looks at the first 50 entries only, enough to tell a per-repo dir.
+const siblingCache = new Map<string, string | null>();
+function siblingRepo(parent: string): string | null {
+  if (!siblingCache.has(parent)) {
+    const prefix = `${sha256(parent)}/`;
+    const names = new Set([...knownRepos.keys()].filter((k) => k.startsWith(prefix)).map((k) => knownRepos.get(k)!));
+    let dirs: string[] = [];
+    try { dirs = readdirSync(parent, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name); } catch { /* unreadable */ }
+    for (const d of dirs.slice(0, 50)) {
+      if (names.size > 1) break;
+      names.add(repoInfo(path.join(parent, d)).name ?? '\0'); // a non-repo dir counts as another repo
+    }
+    siblingCache.set(parent, names.size === 1 && !names.has('\0') ? [...names][0] : null);
+  }
+  return siblingCache.get(parent)!;
 }
 
 // Main checkout of a linked git worktree (e.g. ~/.codex/worktrees/81b2/demo-repo -> ~/Code/demo-repo), else null.
@@ -67,19 +92,23 @@ export function repoInfo(cwd: string | null): RepoInfo {
     const remote = git('remote', 'get-url', 'origin');
     const name = remote ? remote.replace(/\.git$/, '').split(/[/:]/).pop()! : path.basename(mainCheckout(root) ?? root);
     info = { root, name: name || null };
-    if (info.name) knownRepos.set(sha256(root), info.name);
+    if (info.name) remember(root, info.name);
   } else if (existsSync(cwd)) {
     info = { root: null, name: null }; // an existing non-git dir (e.g. ~) is not a repo: every path counts as outside
   } else {
     // Gone (deleted worktree / temp checkout): the deepest dir above it whose repo was seen while it existed, else an
-    // existing parent inside a repo (a worktree dir kept inside the repo), else treat the cwd as a repo root named
-    // after itself. ponytail: that last guess can't tell a deleted non-repo dir from a deleted repo.
+    // existing parent inside a repo (a worktree dir kept inside the repo), else the one repo of the checkouts next to
+    // it in its nearest existing parent (its dir there is the root), else treat the cwd as a repo root named after
+    // itself. The last two are guesses. ponytail: they can't tell a deleted non-repo dir from a deleted repo.
     let up = cwd;
     while (!knownRepos.has(sha256(up)) && path.dirname(up) !== up) up = path.dirname(up);
     let parent = path.dirname(cwd);
     while (!existsSync(parent)) parent = path.dirname(parent);
     const known = knownRepos.get(sha256(up)), above = known ? null : repoInfo(parent).name;
-    info = known ? { root: up, name: known } : above ? { root: cwd, name: above } : { root: cwd, name: path.basename(cwd) || null, guess: true };
+    const sibling = known || above ? null : siblingRepo(parent);
+    info = known ? { root: up, name: known } : above ? { root: cwd, name: above }
+      : sibling ? { root: path.join(parent, path.relative(parent, cwd).split(path.sep)[0]), name: sibling, guess: true }
+      : { root: cwd, name: path.basename(cwd) || null, guess: true };
   }
   repoCache.set(cwd, info);
   return info;

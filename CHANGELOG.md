@@ -6,6 +6,21 @@ All notable changes to Unharness are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `sync` (and `sync --rebuild`) reads every Claude Code and Codex directory it knows: each `sources` path that has
+  session logs, `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, and `~/.claude`/`~/.codex`, each directory once even when two paths
+  lead to it. Before, it read only the one directory of its environment, so a `sync --rebuild` run from a shell without
+  `CLAUDE_CONFIG_DIR` dropped every run of the other accounts. Each session is still routed by the directory it was
+  read from. User skills and the setup fingerprint (user instructions, skills, settings, MCP servers) come from that
+  directory too, and the MCP servers of a `CLAUDE_CONFIG_DIR` account are read from its own `.claude.json`.
+  `UNHARNESS_CLAUDE_DIR`/`UNHARNESS_CODEX_DIR` still name the only directory to read.
+- A worktree deleted before Unharness ever saw it takes the repository of the checkouts next to it (existing, or
+  remembered from earlier syncs), if they all belong to one repository, instead of its directory name. This covers
+  tools that put worktrees under their own directory, one directory per repository. A directory next to checkouts of
+  several repositories, or next to a directory that is not a repository, is still named after itself. Runs already
+  imported with a directory name get the repository after `unharness sync --rebuild`.
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed

@@ -122,8 +122,12 @@ test('repo name: a worktree is named after its repo, also once deleted (remember
   assert.deepEqual(repoInfo(path.join(wt, 'pkg', 'gone')), { root: wt, name: 'app' }); // never resolved before: memory by ancestor
   // a worktree dir inside the repo (e.g. .claude/worktrees/x), deleted and never seen: its parent is still in the repo
   assert.deepEqual(repoInfo(path.join(main, '.claude', 'worktrees', 'x')), { root: path.join(main, '.claude', 'worktrees', 'x'), name: 'app' });
-  // nothing known: the dir name is only a guess
-  const lost = path.join(base, 'tool-worktrees', 'app', 't-2');
+  // never seen, but a remembered checkout next to it was app: a guess, by its siblings
+  const unseen = path.join(base, 'tool-worktrees', 'app', 't-9');
+  assert.deepEqual(repoInfo(path.join(unseen, 'pkg')), { root: unseen, name: 'app', guess: true });
+  // nothing known, and next to a non-repo dir: the dir name is only a guess
+  mkdirSync(path.join(base, 'scratch', 'notes'), { recursive: true });
+  const lost = path.join(base, 'scratch', 't-2');
   assert.deepEqual(repoInfo(lost), { root: lost, name: 't-2', guess: true });
 
   // a guessed run keeps the repo it had (e.g. before `sync --rebuild`); its sibling and subdir runs follow
@@ -140,6 +144,38 @@ test('repo name: a worktree is named after its repo, also once deleted (remember
   const live = bundle(main, 'app');
   keepRepo(live, 'old-name'); // an existing checkout is resolved, never overridden
   assert.equal(live.run.repo, 'app');
+});
+
+test('repo name: a deleted, never seen worktree takes the one repo of the checkouts next to it', async () => {
+  const { repoInfo } = await import('../src/util.ts');
+  const { keepRepo } = await import('../src/db.ts');
+  const base = path.join(realpathSync(tmp), 'siblings');
+  const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'ignore' });
+  const repo = (name: string) => {
+    const main = path.join(base, 'code', name);
+    mkdirSync(main, { recursive: true });
+    git(main, 'init', '-q');
+    git(main, 'remote', 'add', 'origin', `git@example.com:org/${name}.git`);
+    git(main, 'commit', '-q', '--allow-empty', '-m', 'x');
+    return main;
+  };
+  const api = repo('api'), web = repo('web');
+  git(api, 'worktree', 'add', '-q', path.join(base, 'tool', 'api', 't-alive'));
+  // one live worktree among deleted ones: the deleted ones (and their subdirs) are api, rooted at their own dir
+  const gone = path.join(base, 'tool', 'api', 't-gone');
+  assert.deepEqual(repoInfo(path.join(gone, 'apps', 'x')), { root: gone, name: 'api', guess: true });
+  // a parent with checkouts of two repos (or a non-repo dir) tells nothing
+  git(web, 'worktree', 'add', '-q', path.join(base, 'tool', 'mixed', 'w1'));
+  git(api, 'worktree', 'add', '-q', path.join(base, 'tool', 'mixed', 'a1'));
+  assert.deepEqual(repoInfo(path.join(base, 'tool', 'mixed', 'gone')), { root: path.join(base, 'tool', 'mixed', 'gone'), name: 'gone', guess: true });
+  assert.equal(repoInfo(path.join(base, 'code', 'deleted-repo')).name, 'deleted-repo');
+  // re-import (e.g. `sync --rebuild`) of a run an older version named after its dir: the dir name is not kept
+  const old = { cwd: path.join(gone, 'apps', 'x'), run: { repo: 'api' } } as any;
+  keepRepo(old, 'x');
+  assert.equal(old.run.repo, 'api');
+  const seen = { cwd: path.join(base, 'tool', 'api', 't-seen'), run: { repo: 'api' } } as any;
+  keepRepo(seen, 'api-v2'); // imported while it existed under another name: that wins over the guess
+  assert.equal(seen.run.repo, 'api-v2');
 });
 
 test('routing: sources (where the log was read from) beat routes, lose to the repo marker', () => {
@@ -191,5 +227,40 @@ test('sync routes each session to its profile; --rebuild re-routes and keeps tag
     assert.deepEqual(repos.map((r) => r.repo), ['real-repo']); // kept, and its dir remembered for the other runs there
   } finally {
     console.log = log;
+  }
+});
+
+test('sync reads every Claude Code dir (sources, CLAUDE_CONFIG_DIR, ~/.claude), each once, with its own route and skills', async () => {
+  const { main } = await import('../src/cli.ts');
+  const { cpSync, renameSync, symlinkSync } = await import('node:fs');
+  const base = path.join(realpathSync(tmp), 'multi');
+  const home = path.join(base, 'home'), acct = path.join(base, 'acct'), link = path.join(base, 'acct-link');
+  cpSync(path.join(fixtures, 'claude-code'), path.join(home, '.claude'), { recursive: true }); // has skills/demo-skill
+  // the same fixture session under another id, in an account dir without user skills
+  const proj = path.join(acct, 'projects', '-nonexistent-unharness-fixture-demo-repo');
+  cpSync(path.join(fixtures, 'claude-code', 'projects'), path.join(acct, 'projects'), { recursive: true });
+  for (const f of ['', '.jsonl']) renameSync(path.join(proj, `00000000-0000-4000-8000-000000000003${f}`), path.join(proj, `00000000-0000-4000-8000-000000000004${f}`));
+  symlinkSync(acct, link);
+  const env = { HOME: process.env.HOME, UNHARNESS_CLAUDE_DIR: process.env.UNHARNESS_CLAUDE_DIR, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  saveConfig({
+    profiles: { work: { home: path.join(base, 'w') }, private: { home: path.join(base, 'p') } },
+    sources: [{ path: link, profile: 'work' }], default: 'private',
+  });
+  const runs = (p: string) => openDb(dbFile(p)).prepare("SELECT id FROM run WHERE harness = 'claude-code' ORDER BY id").all().map((r: any) => r.id.slice(3, 39));
+  const skill = (p: string) => (openDb(dbFile(p)).prepare("SELECT source FROM skill_invocation WHERE skill_name = 'demo-skill' LIMIT 1").get() as { source: string }).source;
+  const log = console.log;
+  console.log = () => {};
+  try {
+    process.env.HOME = home;
+    delete process.env.UNHARNESS_CLAUDE_DIR;
+    process.env.CLAUDE_CONFIG_DIR = acct; // the same dir as the `sources` link, spelled differently: read once, routed by the link
+    await main(['sync']);
+    assert.deepEqual([...new Set(runs('work'))], ['00000000-0000-4000-8000-000000000004']);
+    assert.deepEqual([...new Set(runs('private'))], ['00000000-0000-4000-8000-000000000003']);
+    assert.equal(skill('private'), 'user'); // ~/.claude/skills/demo-skill
+    assert.equal(skill('work'), 'unknown'); // not a skill of the account the session ran in
+  } finally {
+    console.log = log;
+    for (const [k, v] of Object.entries(env)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 });
