@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createInterface } from 'node:readline/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { openDb, saveBundle, isImported, markImported, repriceAll, tx, type DB } from './db.ts';
+import { openDb, saveBundle, isImported, markImported, repriceAll, tx, keepRepo, loadKnownRepos, saveKnownRepos, type DB } from './db.ts';
 import { refreshPricing } from './pricing.ts';
 import { parseDuration, home } from './util.ts';
 import { activeProfile, dbFile, IMPLICIT, loadConfig, profileNames, routeFor } from './profiles.ts';
@@ -59,9 +59,11 @@ async function sync(opts: { reprice?: boolean; verbose?: boolean; rebuild?: bool
     return;
   }
   const state = openDb(path.join(home(), 'state.sqlite'));
+  loadKnownRepos(state);
   // --rebuild: re-route everything (e.g. after changing profiles). Manual tags follow their run to its new profile;
   // fingerprints are recomputed from the current setup.
   const tags: { run_id: string; tag: string }[] = [];
+  const oldRepos = new Map<string, string>(); // a run whose checkout is gone by now keeps its repo (keepRepo)
   if (opts.rebuild) {
     // only runs that come from log files; eve runs (collector) can't be re-imported
     const fromLogs = `SELECT id FROM run WHERE harness IN (${LOG_ADAPTERS.map((a) => `'${a.id}'`).join(',')})`;
@@ -83,6 +85,7 @@ A backup of each database is written to db.sqlite.bak first. Manual tags are kep
       rmSync(bak, { force: true });
       db.exec(`VACUUM INTO '${bak.replace(/'/g, "''")}'`);
       tags.push(...(db.prepare(`SELECT run_id, tag FROM run_tag WHERE run_id IN (${fromLogs})`).all() as any[]));
+      for (const r of db.prepare(`SELECT id, repo FROM run WHERE id IN (${fromLogs}) AND repo IS NOT NULL`).all() as any[]) oldRepos.set(r.id, r.repo);
       db.exec(`DELETE FROM run_tag WHERE run_id IN (${fromLogs}); DELETE FROM run WHERE id IN (${fromLogs});
         DELETE FROM setup_fingerprint WHERE id NOT IN (SELECT setup_fingerprint_id FROM run WHERE setup_fingerprint_id IS NOT NULL);`);
     }
@@ -102,7 +105,8 @@ A backup of each database is written to db.sqlite.bak first. Manual tags are kep
           const db = dbFor(profile);
           for (const b of bundles) {
             // fingerprint only for first import; saveBundle keeps an existing one
-            const known = db.prepare('SELECT setup_fingerprint_id FROM run WHERE id = ?').get(b.run.id) as { setup_fingerprint_id: string | null } | undefined;
+            const known = db.prepare('SELECT setup_fingerprint_id, repo FROM run WHERE id = ?').get(b.run.id) as { setup_fingerprint_id: string | null; repo: string | null } | undefined;
+            keepRepo(b, oldRepos.get(b.run.id) ?? known?.repo);
             const fp = known?.setup_fingerprint_id ? null : await a.fingerprint({ cwd: b.cwd, model: b.requests[0]?.model ?? null, harness_version: b.run.harness_version });
             tx(db, () => saveBundle(db, b, fp));
           }
@@ -118,6 +122,7 @@ A backup of each database is written to db.sqlite.bak first. Manual tags are kep
     }
     console.log(`${a.id.padEnd(12)} ${scanned} sources, ${imported} imported (${runs} runs)${skipped ? `, ${skipped} not collected (no route)` : ''}${failed ? `, ${failed} failed (--verbose)` : ''}`);
   }
+  saveKnownRepos(state);
   if (perProfile.size > 1 || !perProfile.has(IMPLICIT)) for (const [p, n] of perProfile) console.log(`  → ${p}: ${n} runs`);
   for (const t of tags) {
     for (const db of dbs.values()) if (db.prepare('SELECT 1 FROM run WHERE id = ?').get(t.run_id)) db.prepare('INSERT OR IGNORE INTO run_tag VALUES (?, ?)').run(t.run_id, t.tag);

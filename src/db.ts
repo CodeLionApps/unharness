@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { repoInfo, sha256 } from './util.ts';
+import { knownRepos, rememberRepo, repoInfo, sha256 } from './util.ts';
 import { dbFile } from './profiles.ts';
 import { deriveChecks } from './checks.ts';
 import { costOf, loadPricing } from './pricing.ts';
@@ -66,6 +66,8 @@ const MIGRATIONS = [
   );
   CREATE INDEX otel_span_session ON otel_span(session_id);
   `,
+  // state.sqlite: repo names seen while their checkout existed, by sha256 of the dir (see util.knownRepos)
+  `CREATE TABLE known_repo (dir_hash TEXT PRIMARY KEY, name TEXT NOT NULL);`,
 ];
 
 export type DB = DatabaseSync;
@@ -166,6 +168,24 @@ export function isImported(db: DB, adapter: string, src: SourceRef, parserVersio
 export function markImported(db: DB, adapter: string, src: SourceRef, parserVersion: number) {
   db.prepare('INSERT OR REPLACE INTO source_file VALUES (?, ?, ?, ?, ?, ?)')
     .run(sha256(src.path), adapter, src.size, src.mtime_ms, parserVersion, new Date().toISOString());
+}
+
+export function loadKnownRepos(state: DB) {
+  for (const r of state.prepare('SELECT dir_hash, name FROM known_repo').all() as { dir_hash: string; name: string }[]) knownRepos.set(r.dir_hash, r.name);
+}
+
+export function saveKnownRepos(state: DB) {
+  const put = state.prepare('INSERT OR REPLACE INTO known_repo VALUES (?, ?)');
+  tx(state, () => { for (const [h, name] of knownRepos) put.run(h, name); });
+}
+
+// A run whose cwd is gone gets only a dir-name guess from the adapter. It keeps the repo it was imported with before
+// (`prev`, while its checkout existed), which is then remembered for its dir; or takes one remembered since the parse.
+export function keepRepo(b: RunBundle, prev?: string | null) {
+  if (!b.cwd || existsSync(b.cwd) || b.run.repo !== path.basename(b.cwd)) return;
+  if (prev && prev !== b.run.repo && repoInfo(b.cwd).guess) rememberRepo(b.cwd, prev);
+  const ri = repoInfo(b.cwd);
+  if (!ri.guess && ri.name) b.run.repo = ri.name;
 }
 
 export function repriceAll(db: DB): number {
