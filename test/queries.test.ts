@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb, saveBundle, tx } from '../src/db.ts';
-import { allRuns, listRuns, report, runDetail } from '../src/queries.ts';
+import { allRuns, compare, listRuns, report, runDetail } from '../src/queries.ts';
 import type { RunBundle } from '../src/types.ts';
 
 process.env.UNHARNESS_HOME = '/nonexistent-unharness-home';
@@ -60,4 +60,34 @@ test('session filter: the run and its resumes, not lookalike ids', () => {
   const db = openDb(':memory:');
   tx(db, () => { for (const id of ['cc:s', 'cc:s#1', 'cc:s#2', 'cc:s2', 'cc:s:sub']) saveBundle(db, bundle(id, 'claude-sonnet-4-5', 1, {}, id === 'cc:s:sub' ? 'cc:s' : null)); });
   assert.deepEqual(listRuns(db, { session: 'cc:s' }).map((r) => r.id).sort(), ['cc:s', 'cc:s#1', 'cc:s#2']);
+});
+
+test('resume segments read as one session; setup compare and #n keep segments', () => {
+  const db = openDb(':memory:');
+  const read = (count: number) => ({ files: [{ path: 'a.ts', op: 'read' as const, count }] });
+  tx(db, () => {
+    saveBundle(db, bundle('cc:s', 'claude-sonnet-4-5', 3, read(1)));
+    saveBundle(db, bundle('cc:s#1', 'claude-sonnet-4-5', 2, { ...read(1), compactions: [{ at_request_seq: 0, trigger: 'auto', tokens_before: 1, tokens_after: 1 }] }));
+    saveBundle(db, bundle('cc:s#2', 'claude-opus-4-6', 1, { subagents: [{ child_run_id: 'cc:s:sub', agent_type: 'Explore', status: 'ok' }] }));
+    saveBundle(db, bundle('cc:s:sub', 'claude-sonnet-4-5', 1, {}, 'cc:s#2'));
+  });
+  db.prepare("INSERT INTO run_tag VALUES ('cc:s#1', 'exp:x')").run();
+  const [s] = allRuns(db).filter((r) => !r.parent_run_id);
+  assert.equal(allRuns(db).filter((r) => !r.parent_run_id).length, 1);
+  assert.deepEqual([s.id, s.segments, s.requests, s.total.tokens, s.rereads, s.compactions, s.subagents, s.tags], ['cc:s', ['cc:s', 'cc:s#1', 'cc:s#2'], 3, 4e6, 1, 1, 1, ['exp:x']]);
+  assert.deepEqual(s.models.sort(), ['claude-opus-4-6', 'claude-sonnet-4-5']);
+  assert.ok(s.started_at < s.ended_at);
+  assert.equal(allRuns(db).find((r) => r.id === 'cc:s:sub')!.parent_run_id, 'cc:s');
+
+  const d = runDetail(db, 'cc:s');
+  assert.deepEqual(d.requests.map((r) => r.seq), [0, 1, 2]);
+  assert.deepEqual(d.compactions.map((c) => c.at_request_seq), [1]);
+  assert.deepEqual(d.segments.map((x) => x.id), ['cc:s', 'cc:s#1', 'cc:s#2']);
+  assert.deepEqual(d.subagents.map((x) => x.run?.id), ['cc:s:sub']);
+  assert.deepEqual(d.files.map((f) => [f.path, f.op, f.count]), [['a.ts', 'read', 2]]);
+  assert.deepEqual([runDetail(db, 'cc:s#0').requests.length, runDetail(db, 'cc:s#0').run.id, runDetail(db, 'cc:s#1').run.id], [1, 'cc:s', 'cc:s#1']);
+
+  assert.deepEqual(compare(db, 'harness').map((g) => g.n), [1]);
+  assert.deepEqual(compare(db, 'setup').map((g) => g.n), [3]);
+  assert.equal(report(db, 8.64e7, {}, NOW).current.runs, 1);
 });

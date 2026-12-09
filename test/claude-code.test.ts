@@ -106,9 +106,21 @@ test('skills, compaction, files', () => {
   assert.equal(s.source, 'user'); // fixtures/claude-code/skills/demo-skill exists
   assert.ok(s.tokens_loaded! > 100);
   assert.deepEqual(byId(RESUMED).skills.map((x) => [x.skill_name, x.source]), [['demo-skill', 'user']]); // slash command
+  // SKILL.md read by hand (cat) counts once per skill, without the Skill tool
+  assert.deepEqual(byId(EXPLORE).skills, [
+    { skill_name: 'review', source: 'project', tokens_loaded: null },
+    { skill_name: 'pdf', source: 'user', tokens_loaded: null },
+  ]);
   assert.deepEqual(byId(MAIN).compactions, [{ at_request_seq: 12, trigger: 'manual', tokens_before: 639799, tokens_after: 29005 }]);
   assert.deepEqual(byId(MAIN).files.map((f) => `${f.op}:${f.path}`), ['read:<outside-repo>', 'read:src/app.ts', 'edit:src/app.ts', 'search:src']);
   assert.deepEqual(byId(RESUMED).files.map((f) => `${f.op}:${f.path}`), ['search:src']);
+});
+
+test('bashReads: only what a plain reader reads, never writes or mentions', async () => {
+  const { bashReads } = await import('../src/adapters/claude-code.ts');
+  assert.deepEqual(bashReads('cat a/SKILL.md | head -60; ls .claude/skills && sed -n 1,20p "b/SKILL.md" 2>/dev/null'), ['a/SKILL.md', '1,20p', 'b/SKILL.md']);
+  for (const c of ['cat > a/SKILL.md <<EOF', 'echo x >> a/SKILL.md', 'echo x | tee a/SKILL.md', 'sed -i "" s/x/y/ a/SKILL.md', 'grep -n x a/SKILL.md', 'ls a/SKILL.md', 'cp a/SKILL.md b/'])
+    assert.deepEqual(bashReads(c).filter((f) => f.endsWith('SKILL.md')), [], c);
 });
 
 test('fingerprint: names only, user skill + model + harness', async () => {

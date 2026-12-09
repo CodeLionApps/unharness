@@ -21,6 +21,19 @@ const TRANSCRIPT = new Set(['user', 'assistant', 'system', 'attachment']);
 const DENIAL = /^(Permission for this (action|command) was denied|The user doesn't want to proceed with this tool use|PreToolUse:\S+ hook error)/;
 const EXIT = /^(?:Error: )?Exit code (\d+)/;
 const SKILL_BODY = 'Base directory for this skill';
+// A SKILL.md read by hand (Read, cat) instead of the Skill tool, e.g. a skill outside the session's .claude/skills.
+const SKILL_PATH = /^(.*skills)\/([\w.-]+)\/SKILL\.md$/;
+const SKILL_ROOT = /(^|\/)(\.(claude|agents)\/)?\.?skills$|node_modules|\/plugins\//;
+const READER = /^(cat|head|tail|less|more|bat|sed)$/;
+// Files a Bash command reads: arguments of a plain reader (cat, head, sed without -i…), never a redirect target.
+// shortcut: no real shell parsing (quotes with spaces, xargs, find -exec are missed); fine for agents' usual `cat x | head`.
+export function bashReads(command: string): string[] {
+  return command.split(/&&|\|\||[;|\n]/).flatMap((seg) => {
+    const args = seg.replace(/\d*>>?&?\s*\S+/g, ' ').trim().split(/\s+/).map((a) => a.replace(/^['"]|['"]$/g, ''));
+    if (!READER.test(args[0] ?? '') || (args[0] === 'sed' && args.some((a) => /^(-i|--in-place)/.test(a)))) return [];
+    return args.slice(1).filter((a) => !a.startsWith('-'));
+  });
+}
 
 const ls = (dir: string) => { try { return readdirSync(dir); } catch { return []; } };
 const readJson = (f: string): any => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
@@ -105,6 +118,13 @@ function skillSource(name: string, cwd: string | null, root: string | null): Ski
   return 'unknown';
 }
 
+function readSkillSource(prefix: string, cwd: string | null, root: string | null): SkillInvocation['source'] {
+  if (/node_modules|\/plugins\//.test(prefix)) return 'plugin';
+  const abs = prefix.startsWith('~') ? path.join(homedir(), prefix.slice(1)) : path.resolve(cwd ?? '/', prefix);
+  if ([root, cwd].some((d) => d && abs.startsWith(d + path.sep))) return 'project';
+  return path.relative(homedir(), abs).match(/^\.[^./]/) ? 'user' : 'unknown'; // ~/.claude, ~/.agents, ~/.claude-profiles/x
+}
+
 interface Ctx {
   sessionId: string;
   msgOwner: Map<string, string>; // message.id -> run id (first owner; fork subagents replay parent lines)
@@ -118,6 +138,7 @@ function build(u: Unit, ctx: Ctx): RunBundle | null {
   const { results, skillBody } = ctx.index.get(u.file)!;
   const reqs = new Map<string, { req: Request; out: number; blk: number }>();
   const toolCalls: ToolCall[] = [], intervals: [number, number][] = [], times: number[] = [];
+  const skillReads = new Map<string, { prefix: string; tokens: number | null }>();
   const skills: SkillInvocation[] = [], subagents: SubagentSpawn[] = [], compactions: Compaction[] = [];
   const fileOps: { p: string; op: FileOp }[] = [];
   let cwd: string | null = null, version: string | null = null, branch: string | null = null;
@@ -200,6 +221,11 @@ function build(u: Unit, ctx: Ctx): RunBundle | null {
       }
       toolCalls.push(tc);
       fileOps.push(...filesOf(b.name, b.input));
+      const read = status !== 'ok' ? [] : b.name === 'Read' ? [b.input?.file_path] : b.name === 'Bash' && typeof b.input?.command === 'string' ? bashReads(b.input.command) : [];
+      for (const f of read) {
+        const sm = typeof f === 'string' ? SKILL_PATH.exec(f) : null;
+        if (sm && SKILL_ROOT.test(sm[1]) && !skillReads.has(sm[2])) skillReads.set(sm[2], { prefix: sm[1], tokens: b.name === 'Read' ? estimateTokens(resText) : null });
+      }
 
       const forked = b.name === 'Skill' && res?.line.toolUseResult?.status === 'forked';
       if (b.name === 'Skill') {
@@ -218,6 +244,9 @@ function build(u: Unit, ctx: Ctx): RunBundle | null {
     }
   }
   if (!times.length) return null;
+  for (const [skill_name, { prefix, tokens }] of skillReads) {
+    if (!skills.some((x) => x.skill_name === skill_name)) skills.push({ skill_name, source: readSkillSource(prefix, cwd, repoInfo(cwd).root), tokens_loaded: tokens });
+  }
 
   const requests = [...reqs.values()].map((x) => x.req);
   for (const c of compactions) {

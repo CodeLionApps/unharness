@@ -13,6 +13,12 @@ export interface RunFilter {
   session?: string; // a run and its resumes (<id>#n)
 }
 
+// A resumed session is stored as segments <id>, <id>#1, <id>#2… (one per process, each with its own setup).
+// Views show the session as one run; compare --by setup and setup history keep the segments.
+export const sessionOf = (id: string) => id.split('#')[0];
+const sessionSql = (col: string) => `CASE WHEN instr(${col}, '#') > 0 THEN substr(${col}, 1, instr(${col}, '#') - 1) ELSE ${col} END`;
+export interface RunsOpts { segments?: boolean } // default: resume segments merged into their session
+
 export type ChecksState = 'green' | 'red' | 'none';
 
 const ROLLUP = ['requests', 'input', 'output', 'cache_read', 'cache_write', 'reasoning', 'tokens', 'tool_calls', 'tool_errors', 'tool_denied'] as const;
@@ -56,6 +62,7 @@ export interface RunRow {
   rereads: number;
   files_read: number;
   files_edited: number;
+  segments: string[]; // run ids this row covers, oldest first ([id] when not merged)
 }
 
 const n = (v: unknown) => (typeof v === 'number' ? v : Number(v ?? 0));
@@ -67,25 +74,39 @@ function groupBy<T extends { run_id: string }>(rows: T[]): Map<string, T[]> {
 }
 
 // Every run with its metrics. Filtering happens after, so cost_total can include children outside the window.
-export function allRuns(db: DB): RunRow[] {
-  const runs = db.prepare('SELECT * FROM run ORDER BY ended_at DESC').all() as any[];
+export function allRuns(db: DB, opts: RunsOpts = {}): RunRow[] {
+  const K = (col: string) => (opts.segments ? col : sessionSql(col));
+  const key = opts.segments ? (id: string) => id : sessionOf;
+  const segs = new Map<string, any[]>();
+  for (const r of db.prepare('SELECT * FROM run ORDER BY started_at').all() as any[]) (segs.get(key(r.id)) ?? segs.set(key(r.id), []).get(key(r.id))!).push(r);
+  const add = (xs: any[], k: string) => (xs.every((x) => x[k] == null) ? null : xs.reduce((t, x) => t + n(x[k]), 0));
+  const runs = [...segs].map(([id, rs]) => {
+    const first = rs[0], last = rs.at(-1);
+    return {
+      ...last, id, segments: rs.map((x) => x.id), repo: first.repo ?? last.repo,
+      started_at: first.started_at, ended_at: rs.reduce((m, x) => (x.ended_at > m ? x.ended_at : m), first.ended_at),
+      parent_run_id: first.parent_run_id && key(first.parent_run_id), resumed_from_run_id: rs.length > 1 ? null : first.resumed_from_run_id,
+      active_ms: add(rs, 'active_ms'), tool_ms: add(rs, 'tool_ms'),
+    };
+  }).sort((a, b) => (a.ended_at < b.ended_at ? 1 : a.ended_at > b.ended_at ? -1 : 0));
   const req = new Map((db.prepare(`
-    SELECT run_id, count(*) requests, sum(input) input, sum(output) output, sum(cache_read) cache_read,
+    SELECT ${K('run_id')} run_id, count(*) requests, sum(input) input, sum(output) output, sum(cache_read) cache_read,
       sum(cache_write_5m + cache_write_1h) cache_write, sum(reasoning) reasoning, sum(coalesce(cost_usd,0)) cost,
       sum(cost_usd IS NULL) cost_missing, group_concat(DISTINCT model) models, sum(duration_ms) model_ms
-    FROM request GROUP BY run_id`).all() as any[]).map((r) => [r.run_id, r]));
+    FROM request GROUP BY 1`).all() as any[]).map((r) => [r.run_id, r]));
   const tools = new Map((db.prepare(`
-    SELECT run_id, count(*) calls, sum(status='error') errors, sum(status='denied') denied FROM tool_call GROUP BY run_id`).all() as any[]).map((r) => [r.run_id, r]));
-  const checks = groupBy(db.prepare('SELECT run_id, check_class, passed FROM check_run ORDER BY run_id, seq').all() as any[]);
+    SELECT ${K('run_id')} run_id, count(*) calls, sum(status='error') errors, sum(status='denied') denied FROM tool_call GROUP BY 1`).all() as any[]).map((r) => [r.run_id, r]));
+  const checks = groupBy(db.prepare(`SELECT ${K('c.run_id')} run_id, check_class, passed FROM check_run c JOIN run r ON r.id = c.run_id ORDER BY r.started_at, c.seq`).all() as any[]);
   const simpleCount = (sql: string) => new Map((db.prepare(sql).all() as any[]).map((r) => [r.run_id, n(r.c)]));
-  const compactions = simpleCount('SELECT run_id, count(*) c FROM compaction GROUP BY run_id');
-  const subagents = simpleCount('SELECT run_id, count(*) c FROM subagent_spawn GROUP BY run_id');
+  const compactions = simpleCount(`SELECT ${K('run_id')} run_id, count(*) c FROM compaction GROUP BY 1`);
+  const subagents = simpleCount(`SELECT ${K('run_id')} run_id, count(*) c FROM subagent_spawn GROUP BY 1`);
   const files = new Map((db.prepare(`
-    SELECT run_id, sum(CASE WHEN op='read' AND count>1 THEN count-1 ELSE 0 END) rereads,
+    SELECT run_id, sum(CASE WHEN op='read' AND c>1 THEN c-1 ELSE 0 END) rereads,
       count(DISTINCT CASE WHEN op='read' THEN path END) files_read,
       count(DISTINCT CASE WHEN op IN ('edit','write') THEN path END) files_edited
-    FROM file_access WHERE path != '<outside-repo>' GROUP BY run_id`).all() as any[]).map((r) => [r.run_id, r]));
-  const tags = groupBy(db.prepare('SELECT run_id, tag FROM run_tag ORDER BY tag').all() as any[]);
+    FROM (SELECT ${K('run_id')} run_id, path, op, sum(count) c FROM file_access WHERE path != '<outside-repo>' GROUP BY 1, 2, 3)
+    GROUP BY run_id`).all() as any[]).map((r) => [r.run_id, r]));
+  const tags = groupBy(db.prepare(`SELECT DISTINCT ${K('run_id')} run_id, tag FROM run_tag ORDER BY tag`).all() as any[]);
 
   const rows: RunRow[] = runs.map((r) => {
     const q = req.get(r.id) ?? {};
@@ -103,7 +124,7 @@ export function allRuns(db: DB): RunRow[] {
       resumed_from_run_id: r.resumed_from_run_id, setup_fingerprint_id: r.setup_fingerprint_id,
       active_ms: r.active_ms, tool_ms: r.tool_ms, model_ms: q.model_ms ?? null,
       tags: (tags.get(r.id) ?? []).map((x: any) => x.tag),
-      models: q.models ? String(q.models).split(',') : [],
+      models: q.models ? [...new Set(String(q.models).split(','))] : [],
       requests: n(q.requests), input: n(q.input), output: n(q.output), cache_read: n(q.cache_read),
       cache_write: n(q.cache_write), reasoning: n(q.reasoning),
       tokens: n(q.input) + n(q.output) + n(q.cache_read) + n(q.cache_write),
@@ -114,6 +135,7 @@ export function allRuns(db: DB): RunRow[] {
       red_before_green: firstGreen < 0 ? null : c.slice(0, firstGreen).filter((x) => x.passed === 0).length,
       compactions: compactions.get(r.id) ?? 0, subagents: subagents.get(r.id) ?? 0,
       rereads: n(f.rereads), files_read: n(f.files_read), files_edited: n(f.files_edited),
+      segments: r.segments,
     };
   });
 
@@ -149,8 +171,9 @@ export function filterRuns(rows: RunRow[], f: RunFilter = {}): RunRow[] {
   });
 }
 
+// --session lists the session's segments; everything else lists sessions
 export function listRuns(db: DB, f: RunFilter = {}, limit = 50): RunRow[] {
-  return filterRuns(allRuns(db), f).slice(0, limit);
+  return filterRuns(allRuns(db, { segments: !!f.session }), f).slice(0, limit);
 }
 
 export function resolveRunId(db: DB, prefix: string): string {
@@ -171,27 +194,39 @@ export interface SubagentNode {
   children: SubagentNode[];
 }
 
+// A session id shows the whole session; <id>#n (and <id>#0 for the first one) shows one segment.
 export function runDetail(db: DB, idOrPrefix: string) {
-  const id = resolveRunId(db, idOrPrefix);
-  const rows = allRuns(db);
+  const first = /#0$/.test(idOrPrefix);
+  const id = resolveRunId(db, idOrPrefix.replace(/#0$/, ''));
+  const rows = allRuns(db, { segments: first || id.includes('#') });
   const byId = new Map(rows.map((r) => [r.id, r]));
   const run = byId.get(id)!;
-  const requests = (db.prepare('SELECT * FROM request WHERE run_id = ? ORDER BY seq').all(id) as any[]).map((r) => ({
-    ...r, context: n(r.input) + n(r.cache_read) + n(r.cache_write_5m) + n(r.cache_write_1h),
-  }));
-  const toolCalls = db.prepare('SELECT * FROM tool_call WHERE run_id = ? ORDER BY seq').all(id) as any[];
+  const ids = first ? [id] : run.segments;
+  const segmentRows = ids.length > 1 ? allRuns(db, { segments: true }).filter((r) => ids.includes(r.id)).reverse() : [];
+  const IN = `IN (${ids.map(() => '?').join(', ')})`;
+  // per-segment seqs, shifted so the session reads as one sequence
+  const requests: any[] = [], toolCalls: any[] = [], checks: any[] = [], compactions: any[] = [];
+  let reqOff = 0, toolOff = 0;
+  for (const s of ids) {
+    const rq = db.prepare('SELECT * FROM request WHERE run_id = ? ORDER BY seq').all(s) as any[];
+    const tc = db.prepare('SELECT * FROM tool_call WHERE run_id = ? ORDER BY seq').all(s) as any[];
+    requests.push(...rq.map((r) => ({ ...r, seq: r.seq + reqOff, context: n(r.input) + n(r.cache_read) + n(r.cache_write_5m) + n(r.cache_write_1h) })));
+    toolCalls.push(...tc.map((t) => ({ ...t, seq: t.seq + toolOff, request_seq: t.request_seq == null ? null : t.request_seq + reqOff })));
+    checks.push(...(db.prepare('SELECT * FROM check_run WHERE run_id = ? ORDER BY seq').all(s) as any[]).map((c) => ({ ...c, seq_in_run: c.seq_in_run == null ? null : c.seq_in_run + toolOff })));
+    compactions.push(...(db.prepare('SELECT * FROM compaction WHERE run_id = ? ORDER BY seq').all(s) as any[]).map((c) => ({ ...c, at_request_seq: c.at_request_seq + reqOff })));
+    reqOff += rq.length; toolOff += tc.length;
+  }
   const tools = db.prepare(`
     SELECT tool_name, tool_kind, mcp_server, count(*) calls, sum(status='error') errors, sum(status='denied') denied,
       avg(duration_ms) avg_ms, sum(result_tokens) result_tokens
-    FROM tool_call WHERE run_id = ? GROUP BY tool_name ORDER BY calls DESC`).all(id) as any[];
-  const skills = db.prepare('SELECT skill_name, source, count(*) calls, sum(tokens_loaded) tokens_loaded FROM skill_invocation WHERE run_id = ? GROUP BY skill_name, source').all(id) as any[];
-  const checks = db.prepare('SELECT * FROM check_run WHERE run_id = ? ORDER BY seq').all(id) as any[];
-  const compactions = db.prepare('SELECT * FROM compaction WHERE run_id = ? ORDER BY seq').all(id) as any[];
-  const files = db.prepare('SELECT path, op, count FROM file_access WHERE run_id = ? ORDER BY count DESC, path').all(id) as any[];
+    FROM tool_call WHERE run_id ${IN} GROUP BY tool_name ORDER BY calls DESC`).all(...ids) as any[];
+  const skills = db.prepare(`SELECT skill_name, source, count(*) calls, sum(tokens_loaded) tokens_loaded FROM skill_invocation WHERE run_id ${IN} GROUP BY skill_name, source`).all(...ids) as any[];
+  const files = db.prepare(`SELECT path, op, sum(count) count FROM file_access WHERE run_id ${IN} GROUP BY path, op ORDER BY count DESC, path`).all(...ids) as any[];
   // spawn rows, plus child runs that point at this run without one (e.g. Codex auto-review threads)
   const tree = (runId: string, depth = 0): SubagentNode[] => {
     if (depth > 5) return [];
-    const spawns = db.prepare('SELECT * FROM subagent_spawn WHERE run_id = ? ORDER BY seq').all(runId) as any[];
+    const own = runId === id ? ids : byId.get(runId)?.segments ?? [runId];
+    const spawns = own.flatMap((s) => db.prepare('SELECT * FROM subagent_spawn WHERE run_id = ? ORDER BY seq').all(s) as any[]);
     const linked = new Set(spawns.map((s) => s.child_run_id));
     const orphans = rows.filter((r) => r.parent_run_id === runId && !linked.has(r.id))
       .map((r) => ({ child_run_id: r.id, agent_type: 'subagent', status: 'ok' }));
@@ -204,7 +239,7 @@ export function runDetail(db: DB, idOrPrefix: string) {
   const fingerprint = run.setup_fingerprint_id
     ? db.prepare('SELECT kind, name, hash FROM setup_component WHERE fingerprint_id = ? ORDER BY kind, name').all(run.setup_fingerprint_id) as any[]
     : [];
-  return { run, requests, toolCalls, tools, skills, checks, compactions, files, subagents: tree(id), fingerprint };
+  return { run, segments: segmentRows, requests, toolCalls, tools, skills, checks, compactions, files, subagents: tree(id), fingerprint };
 }
 
 // ---- aggregation ----
@@ -287,6 +322,7 @@ function byModel(db: DB, all: RunRow[], roots: RunRow[]) {
   const reqs = groupBy(db.prepare(`
     SELECT run_id, model, sum(coalesce(cost_usd, 0)) cost, sum(input + output + cache_read + cache_write_5m + cache_write_1h) tokens
     FROM request GROUP BY run_id, model`).all() as any[]);
+  const segsOf = new Map(all.map((r) => [r.id, r.segments]));
   const kids = new Map<string, string[]>();
   for (const r of all) if (r.parent_run_id) (kids.get(r.parent_run_id) ?? kids.set(r.parent_run_id, []).get(r.parent_run_id)!).push(r.id);
   const m = new Map<string, { key: string; runs: number; cost: number; tokens: number }>();
@@ -299,7 +335,7 @@ function byModel(db: DB, all: RunRow[], roots: RunRow[]) {
       if (seen.has(id)) continue;
       seen.add(id);
       stack.push(...(kids.get(id) ?? []));
-      for (const x of reqs.get(id) ?? []) {
+      for (const x of (segsOf.get(id) ?? [id]).flatMap((s) => reqs.get(s) ?? [])) {
         const e = m.get(x.model) ?? m.set(x.model, { key: x.model, runs: 0, cost: 0, tokens: 0 }).get(x.model)!;
         e.cost += n(x.cost); e.tokens += n(x.tokens);
         if (!used.has(x.model)) { used.add(x.model); e.runs++; }
@@ -340,7 +376,7 @@ export type CompareBy = 'harness' | 'setup' | 'tag' | 'model';
 export const MIN_GROUP = 10;
 
 export function compare(db: DB, by: CompareBy, f: RunFilter = {}) {
-  const rows = filterRuns(allRuns(db), f);
+  const rows = filterRuns(allRuns(db, { segments: by === 'setup' }), f); // setup can change between resumes
   const key = (r: RunRow): string[] =>
     by === 'harness' ? [r.harness]
       : by === 'setup' ? [r.setup_fingerprint_id ?? 'unknown']
@@ -366,7 +402,7 @@ export function compare(db: DB, by: CompareBy, f: RunFilter = {}) {
 
 // Fingerprint timeline per harness+repo: each change with metrics before/after and changed components.
 export function setupHistory(db: DB, f: RunFilter = {}) {
-  const rows = filterRuns(allRuns(db), f).filter((r) => r.setup_fingerprint_id).reverse(); // oldest first
+  const rows = filterRuns(allRuns(db, { segments: true }), f).filter((r) => r.setup_fingerprint_id).reverse(); // oldest first
   const comps = (id: string) =>
     new Map((db.prepare('SELECT kind, name, hash FROM setup_component WHERE fingerprint_id = ?').all(id) as any[]).map((c) => [`${c.kind}/${c.name}`, c.hash]));
   const streams = new Map<string, RunRow[]>();

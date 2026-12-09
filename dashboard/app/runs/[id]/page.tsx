@@ -84,6 +84,27 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
         </div>
       </div>
 
+      {d.segments.length > 0 && (
+        <div className="card tablewrap" style={{ marginTop: 16 }}>
+          <h2>Segments</h2>
+          <p className="note">The session was resumed {d.segments.length - 1}× (one segment per process); totals above cover all of them.</p>
+          <table>
+            <thead><tr><th>Segment</th><th>Started → ended</th><th className="r">Cost</th><th className="r">Tools</th><th className="r">Active</th><th>Setup</th></tr></thead>
+            <tbody>{d.segments.map((x, i) => {
+              const seg = i ? x.id : `${x.id}#0`;
+              return (
+                <tr key={x.id}>
+                  <td className="mono"><a href={runHref(seg)}>{seg.slice(seg.indexOf('#'))}</a></td>
+                  <td>{dt(x.started_at)} → {dt(x.ended_at)}</td>
+                  <td className="r">{usd(x.cost_total)}</td><td className="r">{x.total.tool_calls}</td><td className="r">{dur(x.active_ms)}</td>
+                  <td className="mono sub">{x.setup_fingerprint_id ?? '–'}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        </div>
+      )}
+
       <div className="card" style={{ marginTop: 16 }}>
         <h2>Context per request</h2>
         <p className="note">Context = input + cache read + cache write per request. Dashed lines: compactions. Dots: checks (green passed, red failed, grey unknown exit code) at the request that ran them.</p>
@@ -117,7 +138,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
             <table>
               <thead><tr><th></th><th>Class</th><th>Runner</th><th className="r">Exit</th><th className="r">Request</th><th className="r">Time</th></tr></thead>
               <tbody>{d.checks.map((c) => (
-                <tr key={c.seq}>
+                <tr key={`${c.run_id}:${c.seq}`}>
                   <td><span className={`dot ${c.passed == null ? 'none' : c.passed ? 'green' : 'red'}`} aria-label={c.passed == null ? 'unknown' : c.passed ? 'passed' : 'failed'} /></td>
                   <td className="mono">{c.check_class}</td><td>{c.runner}</td><td className="r">{c.exit_code ?? '?'}</td>
                   <td className="r">#{reqSeqOfTool.get(c.seq_in_run) ?? '?'}</td><td className="r">{dur(c.duration_ms)}</td>
@@ -145,7 +166,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
           {!d.compactions.length ? <p className="sub">None.</p> : (
             <table>
               <thead><tr><th className="r">At request</th><th>Trigger</th><th className="r">Before</th><th className="r">After</th></tr></thead>
-              <tbody>{d.compactions.map((c) => <tr key={c.seq}><td className="r">#{c.at_request_seq}</td><td>{c.trigger}</td><td className="r">{num(c.tokens_before)}</td><td className="r">{num(c.tokens_after)}</td></tr>)}</tbody>
+              <tbody>{d.compactions.map((c) => <tr key={`${c.run_id}:${c.seq}`}><td className="r">#{c.at_request_seq}</td><td>{c.trigger}</td><td className="r">{num(c.tokens_before)}</td><td className="r">{num(c.tokens_after)}</td></tr>)}</tbody>
             </table>
           )}
         </div>
